@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Test, build universal binary, smoke test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+          uname -m
+
+      - name: Unit tests
+        run: swift test
+
+      - name: Build universal release binary (arm64 + x86_64)
+        run: |
+          set -euo pipefail
+          swift build -c release --arch arm64 --arch x86_64
+          BIN="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/machands"
+          mkdir -p dist
+          cp "$BIN" dist/machands
+          codesign --force --sign - --identifier io.github.fitzyracing1.machands dist/machands
+          codesign --verify --verbose dist/machands
+          lipo -info dist/machands
+          lipo -verify_arch arm64 x86_64 dist/machands
+          ls -l dist/machands
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          M=dist/machands
+          $M --help | grep -q "machands screenshot"
+          $M --version | tee /dev/stderr | grep -q "^machands "
+
+          # check must exit 0 and print valid JSON with both permission keys.
+          $M check | tee check.json
+          python3 - <<'PY'
+          import json
+          d = json.load(open("check.json"))
+          assert d["ok"] is True
+          assert isinstance(d["accessibility"], bool), d
+          assert isinstance(d["screen_recording"], bool), d
+          print("check JSON ok: accessibility=%s screen_recording=%s" % (d["accessibility"], d["screen_recording"]))
+          PY
+
+          # Read-only commands that need no permission.
+          $M cursor | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"] and "x" in d'
+          $M displays | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"]; print(d)'
+          $M windows | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"]; print("windows:", d["count"])'
+          $M frontmost | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["ok"]; print(d)'
+
+          # Usage errors must exit 2.
+          expect() { want=$1; shift; set +e; "$@" >/dev/null 2>err.txt; got=$?; set -e; cat err.txt;
+                     if [ "$got" != "$want" ]; then echo "expected exit $want from '$*', got $got"; exit 1; fi; }
+          expect 2 $M no-such-command
+          expect 2 $M key cmd+banana
+          expect 2 $M click 10
+          expect 2 $M screenshot
+          echo "exit codes ok"
+
+          # Run the x86_64 slice too when Rosetta is available on the runner.
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            arch -x86_64 $M --version
+            arch -x86_64 $M check >/dev/null
+            echo "x86_64 slice ok"
+          else
+            echo "::notice::Rosetta not available on this runner; x86_64 slice verified with lipo only"
+          fi
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          VERSION="$(dist/machands --version | awk '{print $2}')"
+          cd dist
+          tar -czf "machands-${VERSION}-macos-universal.tar.gz" machands
+          shasum -a 256 machands "machands-${VERSION}-macos-universal.tar.gz" > SHA256SUMS
+          shasum -a 256 machands | awk '{print $1}' > machands.sha256
+          cat SHA256SUMS
+          ls -l
+
+      - name: Check tag matches version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VERSION="$(dist/machands --version | awk '{print $2}')"
+          test "v${VERSION}" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != binary version v${VERSION}"; exit 1; }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: machands-macos-universal
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: machands-macos-universal
+          path: dist
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          cat > notes.md <<NOTES
+          machands ${GITHUB_REF_NAME}: universal (arm64 + x86_64) macOS command-line tool, ad-hoc signed.
+
+          Install:
+
+          \`\`\`sh
+          mkdir -p ~/bin && curl -fsSL https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/machands -o ~/bin/machands && chmod +x ~/bin/machands && ~/bin/machands check
+          \`\`\`
+
+          SHA-256:
+
+          \`\`\`
+          $(cat dist/SHA256SUMS)
+          \`\`\`
+          NOTES
+          gh release create "$GITHUB_REF_NAME" dist/machands dist/*.tar.gz dist/SHA256SUMS dist/machands.sha256 \
+            --repo "$GITHUB_REPOSITORY" --title "machands $GITHUB_REF_NAME" --notes-file notes.md
