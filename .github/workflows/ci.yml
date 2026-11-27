@@ -19,7 +19,7 @@ jobs:
     name: Test, build universal binary, smoke test
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Toolchain
         run: |
@@ -41,7 +41,7 @@ jobs:
           codesign --force --sign - --identifier io.github.fitzyracing1.machands dist/machands
           codesign --verify --verbose dist/machands
           lipo -info dist/machands
-          lipo -verify_arch arm64 x86_64 dist/machands
+          lipo dist/machands -verify_arch arm64 x86_64
           ls -l dist/machands
 
       - name: Smoke test
