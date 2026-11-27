@@ -86,6 +86,70 @@ jobs:
             echo "::notice::Rosetta not available on this runner; x86_64 slice verified with lipo only"
           fi
 
+      - name: End-to-end test (real screenshot, mouse and keyboard)
+        run: |
+          set -euo pipefail
+          M="$PWD/dist/machands"
+          if ! $M check --strict >/dev/null; then
+            echo "::warning::Runner has not granted Accessibility/Screen Recording; skipping end-to-end input test"
+            exit 0
+          fi
+          mkdir -p e2e
+
+          # Screenshot: 1024x768 display capped at --max 800 must give 800x600 + mapping JSON.
+          $M screenshot e2e/screen.png --max 800 | tee e2e/shot.out
+          test -s e2e/screen.png && test -s e2e/screen.png.json
+          sips -g pixelWidth -g pixelHeight e2e/screen.png
+          python3 - <<'PY'
+          import json, subprocess
+          d = json.load(open("e2e/screen.png.json"))
+          b = d["display_bounds_points"]
+          exp_w = min(800, round(b["width"] * d["backing_scale"]))
+          assert d["image_width"] == exp_w or d["image_height"] == 800, d
+          out = subprocess.check_output(["sips", "-g", "pixelWidth", "e2e/screen.png"]).decode()
+          assert ("pixelWidth: %d" % d["image_width"]) in out, out
+          print("screenshot ok:", d["image_width"], "x", d["image_height"], d["mapping"], "via", d["method"])
+          PY
+          $M map 400 300 --meta e2e/screen.png.json | tee e2e/map.out
+          python3 -c 'import json; d=json.load(open("e2e/map.out")); s=json.load(open("e2e/screen.png.json")); assert abs(d["x_exact"] - 400*s["points_per_pixel_x"]) < 0.01, d'
+
+          # Pointer: move / drag must land where asked.
+          pos() { $M cursor | python3 -c 'import json,sys; d=json.load(sys.stdin); print("%d,%d" % (round(d["x"]), round(d["y"])))'; }
+          $M move 200 300; test "$(pos)" = "200,300" || { echo "move landed at $(pos)"; exit 1; }
+          $M drag 100 100 320 240 --steps 10; test "$(pos)" = "320,240" || { echo "drag ended at $(pos)"; exit 1; }
+          $M scroll 0 -40
+
+          # Keyboard: type into a new TextEdit document, select all, copy, read the clipboard.
+          printf 'before' | pbcopy
+          $M focus TextEdit
+          sleep 2
+          $M key esc || true
+          $M key cmd+n
+          sleep 1
+          $M frontmost
+          TEXT='Hello from machands! café ✓ 123'
+          $M type "$TEXT"
+          $M key return
+          $M type -- "-dash line"
+          sleep 0.5
+          $M key cmd+a cmd+c
+          sleep 0.5
+          GOT="$(pbpaste)"
+          printf 'clipboard: %s\n' "$GOT"
+          $M screenshot e2e/textedit.png --max 1200 >/dev/null
+          EXPECTED="$(printf '%s\n%s' "$TEXT" "-dash line")"
+          test "$GOT" = "$EXPECTED" || { echo "typed text mismatch"; exit 1; }
+          $M windows | python3 -c 'import json,sys; d=json.load(sys.stdin); apps={w["app"] for w in d["windows"]}; print(apps); assert "TextEdit" in apps'
+          echo "end-to-end ok"
+
+      - name: Upload end-to-end screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-screenshots
+          path: e2e/
+          if-no-files-found: ignore
+
       - name: Package
         run: |
           set -euo pipefail
