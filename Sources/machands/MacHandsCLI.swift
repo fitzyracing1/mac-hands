@@ -423,8 +423,44 @@ func appJSON(_ app: NSRunningApplication?) -> JSONValue {
 
 func spin(_ seconds: Double) { RunLoop.current.run(until: Date().addingTimeInterval(seconds)) }
 
+func runTool(_ path: String, _ args: [String]) -> String? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return nil }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    guard p.terminationStatus == 0 else { return nil }
+    return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// The focused app, asked fresh each time. NSWorkspace.frontmostApplication is
+/// only refreshed by run-loop notifications, so in a short-lived CLI it is often
+/// stale; prefer the Accessibility API, then Launch Services (lsappinfo).
+func frontmostPID() -> pid_t? {
+    if AXIsProcessTrusted() {
+        let sys = AXUIElementCreateSystemWide()
+        var v: CFTypeRef?
+        if AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute as CFString, &v) == .success,
+           let el = v, CFGetTypeID(el) == AXUIElementGetTypeID() {
+            var pid: pid_t = 0
+            if AXUIElementGetPid(el as! AXUIElement, &pid) == .success, pid > 0 { return pid }
+        }
+    }
+    if let asn = runTool("/usr/bin/lsappinfo", ["front"]), !asn.isEmpty,
+       let info = runTool("/usr/bin/lsappinfo", ["info", "-only", "pid", asn]),
+       let eq = info.lastIndex(of: "=") {
+        let digits = info[info.index(after: eq)...].filter(\.isNumber)
+        if let pid = pid_t(digits), pid > 0 { return pid }
+    }
+    return nil
+}
+
 func frontmostApp() -> NSRunningApplication? {
-    // NSWorkspace updates frontmostApplication via the run loop; let it tick.
+    if let pid = frontmostPID(), let app = NSRunningApplication(processIdentifier: pid) { return app }
     spin(0.05)
     return NSWorkspace.shared.frontmostApplication
 }
@@ -457,8 +493,8 @@ func focus(_ a: ParsedArgs) {
             fail(.failure, "no running app or installed app named '\(name)'", hint: msg.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         launched = match == nil
-        // Wait up to ~5s for it to come to the front.
-        for _ in 0..<25 {
+        // Wait up to ~10s for it to come to the front (cold launches can be slow).
+        for _ in 0..<50 {
             spin(0.2)
             if let f = frontmostApp(), (f.localizedName ?? "").lowercased() == lower || (f.bundleIdentifier ?? "").lowercased() == lower
                 || f.processIdentifier == match?.processIdentifier { break }
